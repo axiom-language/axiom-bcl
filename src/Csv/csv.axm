@@ -1,0 +1,168 @@
+; AXIOM BCL: CSV table reading and writing (AXIOM-only static library).
+;
+; Public API (exported by Csv.axproj):
+;   csv_parse(text)                 -> (Vec (Vec Str))       RFC 4180 style parser (comma, quotes, CRLF/LF)
+;   csv_parse_delim(text, delim)    -> (Vec (Vec Str))       parser with a custom delimiter Char
+;   csv_encode(rows)                -> Str                   serialize table (LF line endings, trailing LF)
+;   csv_encode_delim(rows, delim)   -> Str                   serialize with a custom delimiter Char
+;   csv_read_file(path)             -> (Vec (Vec Str))       read + parse a CSV file
+;   csv_read_file_delim(path, delim)-> (Vec (Vec Str))
+;   csv_write_file(path, rows)      -> Unit                  encode + write a CSV file
+;   csv_write_file_delim(path, rows, delim) -> Unit
+;   csv_escape_field(field, delim)  -> Str                   quote one field when needed
+;   csv_row_count(rows)             -> Int
+;   csv_col_count(rows)             -> Int
+;   csv_is_rectangular(rows)        -> Bool
+;   csv_header(rows)                -> (Vec Str)             first row (or empty Vec)
+;   csv_data_rows(rows)             -> (Vec (Vec Str))       rows without the header row
+;   csv_row(rows, index)            -> (Vec Str)             row by 0-based index
+;   csv_cell(rows, row, col)        -> Str
+;   csv_column(rows, col)           -> (Vec Str)
+;   csv_column_index(rows, name)    -> Int                   header column index or -1
+
+(use io [read_file write_file])
+(use str [str chars join])
+
+(def csv_quote_char Char (chr 34))
+(def csv_comma_char Char (chr 44))
+(def csv_cr_char Char (chr 13))
+(def csv_lf_char Char (chr 10))
+
+(defn csv_parse_delim (text Str) (delim Char) -> (Vec (Vec Str))
+  (let ((cs (chars text))
+        (n (len cs)))
+    (loop ((i 0)
+           (field "")
+           (inQuotes false)
+           (afterRow true)
+           (row (Vec Str) (vec))
+           (rows (Vec (Vec Str)) (vec)))
+      (if (>= i n)
+          (if afterRow
+              rows
+              (let ((seq_end 0))
+                (push! row field)
+                (push! rows row)
+                rows))
+          (let ((c (at cs i)))
+            (if inQuotes
+                (if (= c csv_quote_char)
+                    (if (and (< (+ i 1) n) (= (at cs (+ i 1)) csv_quote_char))
+                        (recur (+ i 2) (append field (str csv_quote_char)) true false row rows)
+                        (recur (+ i 1) field false false row rows))
+                    (recur (+ i 1) (append field (str c)) true false row rows))
+                (cond
+                  ((= c delim)
+                   (let ((seq_delim 0))
+                     (push! row field)
+                     (recur (+ i 1) "" false false row rows)))
+                  ((= c csv_quote_char)
+                   (if (= (len field) 0)
+                       (recur (+ i 1) field true false row rows)
+                       (recur (+ i 1) (append field (str c)) false false row rows)))
+                  ((= c csv_cr_char)
+                   (let ((seq_cr 0))
+                     (push! row field)
+                     (push! rows row)
+                     (let ((nextRow (Vec Str) (vec))
+                           (nextI (if (and (< (+ i 1) n) (= (at cs (+ i 1)) csv_lf_char)) (+ i 2) (+ i 1))))
+                       (recur nextI "" false true nextRow rows))))
+                  ((= c csv_lf_char)
+                   (let ((seq_lf 0))
+                     (push! row field)
+                     (push! rows row)
+                     (let ((nextRow (Vec Str) (vec)))
+                       (recur (+ i 1) "" false true nextRow rows))))
+                  (else
+                   (recur (+ i 1) (append field (str c)) false false row rows)))))))))
+
+(defn csv_parse (text Str) -> (Vec (Vec Str))
+  (csv_parse_delim text csv_comma_char))
+
+(defn csv_escape_field (s Str) (delim Char) -> Str
+  (let ((cs (chars s))
+        (n (len cs)))
+    (let ((needs (loop ((i 0) (flag false))
+                   (if (or flag (= i n))
+                       flag
+                       (let ((c (at cs i)))
+                         (recur (+ i 1)
+                                (or flag
+                                    (= c delim)
+                                    (= c csv_quote_char)
+                                    (= c csv_cr_char)
+                                    (= c csv_lf_char))))))))
+      (if (not needs)
+          s
+          (loop ((i 0) (acc "\""))
+            (if (= i n)
+                (append acc "\"")
+                (let ((c (at cs i)))
+                  (if (= c csv_quote_char)
+                      (recur (+ i 1) (append acc "\"\""))
+                      (recur (+ i 1) (append acc (str c)))))))))))
+
+(defn csv_encode_delim (rows (Vec (Vec Str))) (delim Char) -> Str
+  (if (= (len rows) 0)
+      ""
+      (let ((lines (map (fn (row) (join (str delim) (map (fn (f) (csv_escape_field f delim)) row))) rows)))
+        (append (join "\n" lines) "\n"))))
+
+(defn csv_encode (rows (Vec (Vec Str))) -> Str
+  (csv_encode_delim rows csv_comma_char))
+
+(defn csv_read_file_delim (path Str) (delim Char) -> (Vec (Vec Str))
+  (csv_parse_delim (read_file path) delim))
+
+(defn csv_read_file (path Str) -> (Vec (Vec Str))
+  (csv_read_file_delim path csv_comma_char))
+
+(defn csv_write_file_delim (path Str) (rows (Vec (Vec Str))) (delim Char) -> Unit
+  (write_file path (csv_encode_delim rows delim)))
+
+(defn csv_write_file (path Str) (rows (Vec (Vec Str))) -> Unit
+  (write_file path (csv_encode rows)))
+
+(defn csv_row_count (rows (Vec (Vec Str))) -> Int
+  (len rows))
+
+(defn csv_col_count (rows (Vec (Vec Str))) -> Int
+  (if (= (len rows) 0)
+      0
+      (len (at rows 0))))
+
+(defn csv_is_rectangular (rows (Vec (Vec Str))) -> Bool
+  (let ((cc (csv_col_count rows))
+        (nr (csv_row_count rows)))
+    (loop ((i 0) (ok true))
+      (if (or (not ok) (= i nr))
+          ok
+          (recur (+ i 1) (and ok (= (len (at rows i)) cc)))))))
+
+(defn csv_header (rows (Vec (Vec Str))) -> (Vec Str)
+  (let ((empty_row (Vec Str) (vec)))
+    (if (= (len rows) 0)
+        empty_row
+        (at rows 0))))
+
+(defn csv_data_rows (rows (Vec (Vec Str))) -> (Vec (Vec Str))
+  (if (= (len rows) 0)
+      rows
+      (slice rows 1 (len rows))))
+
+(defn csv_row (rows (Vec (Vec Str))) (index Int) -> (Vec Str)
+  (at rows index))
+
+(defn csv_cell (rows (Vec (Vec Str))) (row Int) (col Int) -> Str
+  (at (at rows row) col))
+
+(defn csv_column (rows (Vec (Vec Str))) (col Int) -> (Vec Str)
+  (map (fn (row) (at row col)) rows))
+
+(defn csv_column_index (rows (Vec (Vec Str))) (name Str) -> Int
+  (let ((hdr (csv_header rows)))
+    (loop ((i 0) (found -1))
+      (if (or (>= found 0) (= i (len hdr)))
+          found
+          (recur (+ i 1)
+                 (if (= (at hdr i) name) i found))))))

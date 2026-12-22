@@ -1,0 +1,35 @@
+{
+  "$schema": "https://axiom-lang.local/schema/axproj-1.0.json",
+  "name": "Axiom.BCL.Csv",
+  "version": "1.0.0",
+  "description": "AXIOM-only BCL CSV table library (RFC 4180 parsing/serialization and file read/write) compiled as a static library for other AXIOM projects.",
+  "author": "AXIOM BCL",
+  "outputType": "staticLibrary",
+  "outputName": "Axiom.BCL.Csv",
+  "outputDirectory": "bin",
+  "targetTriple": "x86_64-pc-windows-msvc",
+  "sources": {
+    "include": [ "**/*.axm" ],
+    "exclude": [ "bin/**", "obj/**" ]
+  },
+  "exports": [
+    "csv_parse",
+    "csv_parse_delim",
+    "csv_escape_field",
+    "csv_encode",
+    "csv_encode_delim",
+    "csv_read_file",
+    "csv_read_file_delim",
+    "csv_write_file",
+    "csv_write_file_delim",
+    "csv_row_count",
+    "csv_col_count",
+    "csv_is_rectangular",
+    "csv_header",
+    "csv_data_rows",
+    "csv_row",
+    "csv_cell",
+    "csv_column",
+    "csv_column_index"
+  ]
+}
