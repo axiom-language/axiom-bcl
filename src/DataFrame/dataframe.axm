@@ -1,0 +1,284 @@
+; AXIOM BCL: R-like DataFrame data structure (AXIOM-only static library).
+;
+; Representation (opaque to callers):
+;   DataFrame = (Tuple (Vec Str) (Vec (Vec Str)))
+;     field 0 : column names (header row, ordered)
+;     field 1 : data rows (row-major), every row has exactly (len field 0) cells
+;
+; Rows are stored as text cells (the same representation produced by the CSV BCL),
+; and typed column accessors (`df_col_f64`, `df_col_int`) parse/validate cell values
+; deterministically (trapping on malformed values). Column-major style operations
+; (`df_select`, `df_filter`, `df_arrange_*`, `df_mutate_*`, `df_group_*`) return new
+; independent DataFrames (value semantics; the input frame is not mutated).
+;
+; Public API (exported by DataFrame.axproj):
+;   Constructors / IO : df_new df_from_table df_from_csv df_from_csv_delim
+;                       df_from_csv_text df_from_csv_text_delim df_to_table
+;                       df_to_csv df_to_csv_delim df_to_csv_text df_to_csv_text_delim
+;   Shape / metadata  : df_nrow df_ncol df_colnames df_rows df_col_index df_has_col
+;   Access            : df_col df_col_by_name df_row df_cell df_cell_by_name
+;   Typed columns     : df_col_f64 df_col_f64_by_name df_col_int df_col_int_by_name
+;   Numeric summary   : df_col_sum_f64 df_col_mean_f64 df_col_min_f64 df_col_max_f64
+;   Manipulation      : df_select df_drop_col df_rename_col df_mutate_col df_mutate_f64
+;                       df_filter df_arrange_f64 df_arrange_str df_head df_slice_rows
+;   Grouping          : df_group_count df_group_mean_f64
+
+(use coll [vec len push! slice append])
+(use str [str fmt])
+
+; ---------------------------------------------------------------------
+; Internal helpers (not exported)
+; ---------------------------------------------------------------------
+
+(defn df_parse_f64_or_panic (s Str) -> F64
+  (match (parse_f64 s)
+    ((Some x) x)
+    (None (panic (fmt "df: cell '{}' is not a valid F64 value" s)))))
+
+(defn df_parse_int_or_panic (s Str) -> Int
+  (match (parse_int s)
+    ((Some x) x)
+    (None (panic (fmt "df: cell '{}' is not a valid Int value" s)))))
+
+(defn df_flip_ordering (o Ordering) -> Ordering
+  (if (= o Lt) Gt (if (= o Gt) Lt Eq)))
+
+(defn df_require_col (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> Int
+  (let ((idx (df_col_index df column_name)))
+    (if (< idx 0)
+        (panic (fmt "df: column '{}' does not exist" column_name))
+        idx)))
+
+(defn df_remove_at_str (xs (Vec Str)) (idx Int) -> (Vec Str)
+  (let ((res (Vec Str) (vec)))
+    (for (i (range 0 (len xs)))
+      (when (!= i idx)
+        (push! res (at xs i))))
+    res))
+
+; ---------------------------------------------------------------------
+; Constructors / CSV IO
+; ---------------------------------------------------------------------
+
+(defn df_new (headers (Vec Str)) (rows (Vec (Vec Str))) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((ncol (len headers))
+        (rows_copy (map (fn (row) (slice row 0 (len row))) rows)))
+    (for (row rows_copy)
+      (when (not (= (len row) ncol))
+        (panic (fmt "df_new: row length {} does not match column count {}" (len row) ncol))))
+    (tuple (slice headers 0 (len headers)) rows_copy)))
+
+(defn df_from_table (table (Vec (Vec Str))) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (when (= (len table) 0)
+    (panic "df_from_table: table is empty (missing header row)"))
+  (df_new (at table 0) (csv_data_rows table)))
+
+(defn df_from_csv (path Str) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_from_table (csv_read_file path)))
+
+(defn df_from_csv_delim (path Str) (delim Char) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_from_table (csv_read_file_delim path delim)))
+
+(defn df_from_csv_text (text Str) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_from_table (csv_parse text)))
+
+(defn df_from_csv_text_delim (text Str) (delim Char) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_from_table (csv_parse_delim text delim)))
+
+(defn df_to_table (df (Tuple (Vec Str) (Vec (Vec Str)))) -> (Vec (Vec Str))
+  (let ((table (Vec (Vec Str)) (vec))
+        (headers (at df 0))
+        (rows (at df 1)))
+    (push! table (slice headers 0 (len headers)))
+    (for (row rows)
+      (push! table (slice row 0 (len row))))
+    table))
+
+(defn df_to_csv (path Str) (df (Tuple (Vec Str) (Vec (Vec Str)))) -> Unit
+  (csv_write_file path (df_to_table df)))
+
+(defn df_to_csv_delim (path Str) (df (Tuple (Vec Str) (Vec (Vec Str)))) (delim Char) -> Unit
+  (csv_write_file_delim path (df_to_table df) delim))
+
+(defn df_to_csv_text (df (Tuple (Vec Str) (Vec (Vec Str)))) -> Str
+  (csv_encode (df_to_table df)))
+
+(defn df_to_csv_text_delim (df (Tuple (Vec Str) (Vec (Vec Str)))) (delim Char) -> Str
+  (csv_encode_delim (df_to_table df) delim))
+
+; ---------------------------------------------------------------------
+; Shape / metadata / access
+; ---------------------------------------------------------------------
+
+(defn df_nrow (df (Tuple (Vec Str) (Vec (Vec Str)))) -> Int
+  (len (at df 1)))
+
+(defn df_ncol (df (Tuple (Vec Str) (Vec (Vec Str)))) -> Int
+  (len (at df 0)))
+
+(defn df_colnames (df (Tuple (Vec Str) (Vec (Vec Str)))) -> (Vec Str)
+  (slice (at df 0) 0 (len (at df 0))))
+
+(defn df_rows (df (Tuple (Vec Str) (Vec (Vec Str)))) -> (Vec (Vec Str))
+  (map (fn (row) (slice row 0 (len row))) (at df 1)))
+
+(defn df_col_index (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> Int
+  (let ((headers (at df 0)))
+    (loop ((i 0) (found -1))
+      (if (or (>= found 0) (= i (len headers)))
+          found
+          (recur (+ i 1)
+                 (if (= (at headers i) column_name) i found))))))
+
+(defn df_has_col (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> Bool
+  (>= (df_col_index df column_name) 0))
+
+(defn df_col (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> (Vec Str)
+  (when (or (< col 0) (>= col (df_ncol df)))
+    (panic (fmt "df_col: column index {} out of range" col)))
+  (map (fn (row) (at row col)) (at df 1)))
+
+(defn df_col_by_name (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> (Vec Str)
+  (df_col df (df_require_col df column_name)))
+
+(defn df_row (df (Tuple (Vec Str) (Vec (Vec Str)))) (row_index Int) -> (Vec Str)
+  (let ((row (at (at df 1) row_index)))
+    (slice row 0 (len row))))
+
+(defn df_cell (df (Tuple (Vec Str) (Vec (Vec Str)))) (row_index Int) (col Int) -> Str
+  (at (at (at df 1) row_index) col))
+
+(defn df_cell_by_name (df (Tuple (Vec Str) (Vec (Vec Str)))) (row_index Int) (column_name Str) -> Str
+  (df_cell df row_index (df_require_col df column_name)))
+
+(defn df_col_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> (Vec F64)
+  (map (fn (s) (df_parse_f64_or_panic s)) (df_col df col)))
+
+(defn df_col_f64_by_name (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> (Vec F64)
+  (df_col_f64 df (df_require_col df column_name)))
+
+(defn df_col_int (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> (Vec Int)
+  (map (fn (s) (df_parse_int_or_panic s)) (df_col df col)))
+
+(defn df_col_int_by_name (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> (Vec Int)
+  (df_col_int df (df_require_col df column_name)))
+
+; ---------------------------------------------------------------------
+; Numeric summary helpers
+; ---------------------------------------------------------------------
+
+(defn df_col_sum_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> F64
+  (sum (df_col_f64 df col)))
+
+(defn df_col_mean_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> F64
+  (let ((xs (df_col_f64 df col)))
+    (when (= (len xs) 0)
+      (panic "df_col_mean_f64: column is empty"))
+    (/ (sum xs) (toF64 (len xs)))))
+
+(defn df_col_min_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> F64
+  (match (min_of (df_col_f64 df col))
+    ((Some x) x)
+    (None (panic "df_col_min_f64: column is empty"))))
+
+(defn df_col_max_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> F64
+  (match (max_of (df_col_f64 df col))
+    ((Some x) x)
+    (None (panic "df_col_max_f64: column is empty"))))
+
+; ---------------------------------------------------------------------
+; Column/row manipulation (returns new DataFrames; input is not mutated)
+; ---------------------------------------------------------------------
+
+(defn df_select (df (Tuple (Vec Str) (Vec (Vec Str)))) (selected (Vec Str)) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((idxs (map (fn (nm) (df_require_col df nm)) selected)))
+    (let ((new_rows (map (fn (row) (map (fn (ci) (at row ci)) idxs)) (at df 1))))
+      (df_new selected new_rows))))
+
+(defn df_drop_col (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((idx (df_require_col df column_name))
+        (new_headers (df_remove_at_str (at df 0) idx))
+        (new_rows (map (fn (row) (df_remove_at_str row idx)) (at df 1))))
+    (df_new new_headers new_rows)))
+
+(defn df_rename_col (df (Tuple (Vec Str) (Vec (Vec Str)))) (old_name Str) (new_name Str) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((idx (df_require_col df old_name)))
+    (when (and (df_has_col df new_name) (not (= old_name new_name)))
+      (panic (fmt "df_rename_col: column '{}' already exists" new_name)))
+    (let ((new_headers (df_colnames df)))
+      (set! (at new_headers idx) new_name)
+      (df_new new_headers (at df 1)))))
+
+(defn df_mutate_col (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) (col_values (Vec Str)) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((n (df_nrow df)))
+    (when (!= (len col_values) n)
+      (panic (fmt "df_mutate_col: value count {} does not match row count {}" (len col_values) n)))
+    (let ((idx (df_col_index df column_name)))
+      (if (>= idx 0)
+          (let ((new_rows (for_collect (r (range 0 n))
+                           (let ((row_copy (slice (at (at df 1) r) 0 (df_ncol df))))
+                             (set! (at row_copy idx) (at col_values r))
+                             row_copy))))
+            (df_new (at df 0) new_rows))
+          (let ((new_headers (append (at df 0) [ column_name ]))
+                (new_rows (for_collect (r (range 0 n))
+                             (append (at (at df 1) r) [ (at col_values r) ]))))
+            (df_new new_headers new_rows))))))
+
+(defn df_mutate_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (column_name Str) (numeric (Vec F64)) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_mutate_col df column_name (map (fn (v) (str v)) numeric)))
+
+(defn df_filter (df (Tuple (Vec Str) (Vec (Vec Str)))) (pred (-> (Vec Str) Bool)) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_new (at df 0) (filter pred (at df 1))))
+
+(defn df_arrange_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) (descending Bool) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((cmpf (fn ((a (Vec Str)) (b (Vec Str)))
+                (let ((va (df_parse_f64_or_panic (at a col)))
+                      (vb (df_parse_f64_or_panic (at b col)))
+                      (base (cmp va vb)))
+                  (if descending (df_flip_ordering base) base)))))
+    (df_new (df_colnames df) (sort_by cmpf (at df 1)))))
+
+(defn df_arrange_str (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) (descending Bool) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (let ((cmpf (fn ((a (Vec Str)) (b (Vec Str)))
+                (let ((base (cmp (at a col) (at b col))))
+                  (if descending (df_flip_ordering base) base)))))
+    (df_new (df_colnames df) (sort_by cmpf (at df 1)))))
+
+(defn df_head (df (Tuple (Vec Str) (Vec (Vec Str)))) (k Int) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (when (< k 0)
+    (panic (fmt "df_head: negative row count {}" k)))
+  (let ((n (df_nrow df))
+        (limit (if (< k n) k n)))
+    (df_new (df_colnames df) (slice (at df 1) 0 limit))))
+
+(defn df_slice_rows (df (Tuple (Vec Str) (Vec (Vec Str)))) (start Int) (end_pos Int) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (df_new (df_colnames df) (slice (at df 1) start end_pos)))
+
+; ---------------------------------------------------------------------
+; Grouping / summarization
+; ---------------------------------------------------------------------
+
+(defn df_group_count (df (Tuple (Vec Str) (Vec (Vec Str)))) (col Int) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (when (or (< col 0) (>= col (df_ncol df)))
+    (panic (fmt "df_group_count: column index {} out of range" col)))
+  (let ((headers (at df 0))
+        (group_rows (group_by (fn (row) (at row col)) (at df 1))))
+    (let ((new_headers [ (at headers col) "count" ])
+          (new_rows (for_collect (k (keys group_rows))
+                      [ k (str (len (at group_rows k))) ])))
+      (df_new new_headers new_rows))))
+
+(defn df_group_mean_f64 (df (Tuple (Vec Str) (Vec (Vec Str)))) (group_col Int) (value_col Int) -> (Tuple (Vec Str) (Vec (Vec Str)))
+  (when (or (< group_col 0) (>= group_col (df_ncol df)))
+    (panic (fmt "df_group_mean_f64: group column index {} out of range" group_col)))
+  (when (or (< value_col 0) (>= value_col (df_ncol df)))
+    (panic (fmt "df_group_mean_f64: value column index {} out of range" value_col)))
+  (let ((headers (at df 0))
+        (group_rows (group_by (fn (row) (at row group_col)) (at df 1))))
+    (let ((new_headers [ (at headers group_col) "mean" ])
+          (new_rows (for_collect (k (keys group_rows))
+                      (let ((vals (map (fn (row) (df_parse_f64_or_panic (at row value_col)))
+                                       (at group_rows k))))
+                        [ k (str (/ (sum vals) (toF64 (len vals)))) ]))))
+      (df_new new_headers new_rows))))
