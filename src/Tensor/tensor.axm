@@ -121,6 +121,19 @@
 ; FP64 tensor: internal elementwise helpers
 ; ---------------------------------------------------------------------
 
+(defn tensor_pow_real (x F64) (y F64) -> F64
+  (if (> x 0.0)
+      (exp (* y (log x)))
+      (if (= x 0.0)
+          (if (> y 0.0)
+              0.0
+              (if (= y 0.0) 1.0 inf))
+          (if (and (= y (floor y)) (< (abs y) 1.0e9))
+              (let ((mag (exp (* y (log (- x)))))
+                    (n (toInt y)))
+                (if (= (mod n 2) 0) mag (- mag)))
+              nan))))
+
 (defn tensor_f64_bin_apply (op Int) (x F64) (y F64) -> F64
   (cond
     ((= op 0) (+ x y))
@@ -129,7 +142,7 @@
     ((= op 3) (/ x y))
     ((= op 4) (max x y))
     ((= op 5) (min x y))
-    ((= op 6) (pow x y))
+    ((= op 6) (tensor_pow_real x y))
     (else (+ x y))))
 
 (defn tensor_f64_un_apply (op Int) (x F64) -> F64
@@ -349,7 +362,7 @@
                          (panic "tensor_f64_reshape: invalid dimension"))
                        (if (= dim -1)
                            (recur (+ d 1) (+ negs 1) known)
-                           (recur (+ d 1) negs (* known dim)))))))))
+                           (recur (+ d 1) negs (* known dim))))))))
     (let ((negs (at scan 0))
           (known (at scan 1)))
       (when (> negs 1)
@@ -371,7 +384,7 @@
             (when (not (= total n))
               (panic (fmt "tensor_f64_reshape: cannot reshape {} elements into shape of size {}" n total)))
             (let ((da (at a 1)))
-              (tuple resolved (slice da 0 (len da)))))))))
+              (tuple resolved (slice da 0 (len da))))))))))
 
 ; ---------------------------------------------------------------------
 ; FP64 tensor: reductions
@@ -750,7 +763,7 @@
                         (y (at db i)))
                     (if (<= (abs (- x y)) (+ atol (* rtol (abs y))))
                         (recur (+ i 1))
-                        false)))))))))
+                        false))))))))
 
 (defn tensor_f64_to_f32 (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F32))
   (let ((da (at a 1))
@@ -774,7 +787,7 @@
     ((= op 3) (/ x y))
     ((= op 4) (max x y))
     ((= op 5) (min x y))
-    ((= op 6) (toF32 (pow (toF64 x) (toF64 y))))
+    ((= op 6) (toF32 (tensor_pow_real (toF64 x) (toF64 y))))
     (else (+ x y))))
 
 (defn tensor_f32_un_apply (op Int) (x F32) -> F32
@@ -994,7 +1007,7 @@
                          (panic "tensor_f32_reshape: invalid dimension"))
                        (if (= dim -1)
                            (recur (+ d 1) (+ negs 1) known)
-                           (recur (+ d 1) negs (* known dim)))))))))
+                           (recur (+ d 1) negs (* known dim))))))))
     (let ((negs (at scan 0))
           (known (at scan 1)))
       (when (> negs 1)
@@ -1016,7 +1029,7 @@
             (when (not (= total n))
               (panic (fmt "tensor_f32_reshape: cannot reshape {} elements into shape of size {}" n total)))
             (let ((da (at a 1)))
-              (tuple resolved (slice da 0 (len da)))))))))
+              (tuple resolved (slice da 0 (len da))))))))))
 
 ; ---------------------------------------------------------------------
 ; FP64 tensor: reductions
@@ -1395,7 +1408,7 @@
                         (y (at db i)))
                     (if (<= (abs (- x y)) (+ atol (* rtol (abs y))))
                         (recur (+ i 1))
-                        false)))))))))
+                        false))))))))
 
 (defn tensor_f32_to_f64 (a (Tuple (Vec Int) (Vec F32))) -> (Tuple (Vec Int) (Vec F64))
   (let ((da (at a 1))
