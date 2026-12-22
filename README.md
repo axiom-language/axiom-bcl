@@ -136,3 +136,63 @@ project and exporting VB-friendly wrappers plus an AXIOM selfcheck) and
 `demo/VbTensorDemo/VbTensorDemo.vbproj` (VB.NET consumer verifying creation, broadcasting,
 elementwise/unary ops, matmul, transpose/reshape, reductions, slicing/concat, softmax,
 broadcast bias + MLP forward pass, and FP32 rounding semantics).
+
+### `src/KMeans` — `Axiom.BCL.KMeans`
+Tensor-based K-Means clustering built on `Axiom.BCL.Tensor` (`references: ["../Tensor/Tensor.axproj"]`).
+Squared distances are computed by tensor broadcasting (`reshape X [n 1 d]`, centroids `[1 k d]`,
+subtract, square, `sum_axis 2` -> `[n k]`); centroid updates use column masks and `sum_axis`/scaling;
+initialization is k-means++ with a deterministic LCG PRNG seeded by the caller.
+
+Public AXIOM API:
+- `kmeans_dist2(x, centroids) -> F64Tensor [n k]`
+- `kmeans_assign(x, centroids) -> (Vec Int)` labels (argmin distance per row)
+- `kmeans_inertia(x, centroids, labels) -> F64` (sum of squared distances)
+- `kmeans_kmeanspp_init(x, k, seed) -> F64Tensor [k d]`
+- `kmeans_update_centroids(x, labels, k, old_centroids) -> F64Tensor [k d]` (empty clusters keep old centroid)
+- `kmeans_fit_tensor(x, k, max_iters, seed)` and `kmeans_fit(x_flat, n, d, k, max_iters, seed)`
+  return `(Tuple (Vec Int) (Vec F64) F64 Int)` = (labels, centroids flat row-major, inertia, iterations)
+- `kmeans_predict_tensor(x, centroids) -> (Vec Int)`, `kmeans_predict(x_flat, n, d, centroids_flat, k) -> (Vec Int)`
+
+Traps on invalid ranks/shapes, `k` outside `[1, n]`, empty input, `max_iters < 1`, mismatched lengths,
+and out-of-range labels.
+
+Build:
+```bash
+axc build bcl/src/KMeans/KMeans.axproj
+```
+Outputs `bcl/src/KMeans/bin/Axiom.BCL.KMeans.{ll,obj,lib}`.
+
+Demo/test projects: `demo/KMeansAxiom/KMeansDemo.axproj` (reads `demo/bezdekIris.csv` through
+`Axiom.BCL.DataFrame`/`Csv`, exposes fit/predict/purity APIs) and
+`demo/VbKMeansDemo/VbKMeansDemo.vbproj` (VB.NET checks WCSS recomputation, assignment optimality,
+purity, prediction consistency, determinism and k=2/k=3 inertia ordering; reported inertia 78.8514,
+purity 0.8933 for k=3).
+
+### `src/Mlp` — `Axiom.BCL.Mlp`
+Tensor-based multilayer perceptron built on `Axiom.BCL.Tensor` (`references: ["../Tensor/Tensor.axproj"]`).
+Architecture: input `[batch, in_dim]` -> dense W1/b1 -> hidden activation (0 = tanh, 1 = sigmoid) ->
+dense W2/b2 -> softmax. Loss is softmax cross-entropy; training is full-batch gradient descent via
+backpropagation using tensor matmul/transpose/broadcast arithmetic. Deterministic Xavier-uniform
+initialization seeded by the caller.
+
+Model value: `MlpModel = (Tuple F64Tensor F64Tensor F64Tensor F64Tensor Int)` = `(W1, b1, W2, b2, hidden_act)`.
+Public AXIOM API:
+- `mlp_model_init(in_dim, hidden_dim, out_dim, hidden_act, seed) -> MlpModel`
+- `mlp_w1`, `mlp_b1`, `mlp_w2`, `mlp_b2`, `mlp_hidden_act` accessors
+- `mlp_forward_logits(model, x)`, `mlp_predict_proba(model, x)`
+- `mlp_one_hot(labels, classes) -> F64Tensor`
+- `mlp_cross_entropy(probs, y) -> F64`, `mlp_loss(model, x, y) -> F64`
+- `mlp_predict(model, x) -> (Vec Int)`, `mlp_accuracy(model, x, labels) -> F64`
+- `mlp_train_step(model, x, y, lr) -> MlpModel`, `mlp_fit(model, x, y, epochs, lr) -> MlpModel`
+
+Build:
+```bash
+axc build bcl/src/Mlp/Mlp.axproj
+```
+Outputs `bcl/src/Mlp/bin/Axiom.BCL.Mlp.{ll,obj,lib}`.
+
+Demo/test projects: `demo/MlpTensorAxiom/MlpTensorDemo.axproj` (reads `demo/bezdekIris.csv` via
+DataFrame, standardizes features with tensor ops, stratified 120/30 split, trains/evaluates MLP and
+returns metrics/confusion data) and `demo/VbMlpTensorDemo/VbMlpTensorDemo.vbproj` (VB.NET checks XOR
+selfcheck, loss decrease, accuracy, confusion matrix, probability normalization/argmax and determinism;
+4->16 tanh->3, 600 epochs, lr 0.5, seed 42 reaches ~98.3% train / ~96.7% test accuracy on the 120/30 split).
