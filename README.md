@@ -95,3 +95,44 @@ DataFrame/CSV static libraries if needed).
 Demo/test projects: `demo/StatsAxiom/StatsDemo.axproj` (AXIOM library referencing this project and
 using DataFrame/CSV APIs on `demo/bezdekIris.csv`) and `demo/VbStatsDemo/VbStatsDemo.vbproj`
 (VB.NET consumer verifying t-test statistics/p-values and BH FDR adjusted p-values).
+
+### `src/Tensor` — `Axiom.BCL.Tensor`
+TensorFlow-like tensor library written entirely in AXIOM (no VB interop). Provides immutable
+FP64 and FP32 tensor objects with identical operator suites, NumPy/TensorFlow-style
+trailing-axis broadcasting and deterministic traps on invalid shapes/indices.
+
+Representation:
+- `F64Tensor = (Tuple (Vec Int) (Vec F64))` and `F32Tensor = (Tuple (Vec Int) (Vec F32))`
+  as `[shape, flat row-major data]`. Rank-0 tensors are scalars (empty shape, one value).
+- Every operator returns a new tensor and copies shape/data (functional semantics).
+
+Public AXIOM API (each name exists with `_f64` and `_f32`, e.g. `tensor_f64_matmul` /
+`tensor_f32_matmul`):
+- Creation: `new(shape, values)`, `zeros`, `ones`, `full`, `scalar`, `vector`, `eye(n)`,
+  `arange(start, stop, step)`, `from_rows(rows)`
+- Metadata / cast: `shape`, `ndim`, `size`, `dtype` (`"F64"`/`"F32"`), `to_vec`, `item`,
+  `tensor_f64_to_f32`, `tensor_f32_to_f64`
+- Binary (broadcasting): `add`, `sub`, `mul`, `div`, `maximum`, `minimum`, `pow`
+- Unary / activations: `neg`, `abs`, `sqrt`, `exp`, `log`, `sin`, `cos`, `square`,
+  `reciprocal`, `relu`, `sigmoid`, `tanh`, `softmax` (last axis, max-subtracted)
+- Linear algebra: `matmul` (rank-2), `dot` (rank-1 -> rank-0), `transpose` (reverses axes),
+  `reshape` (supports one `-1` dimension)
+- Reductions: `reduce_sum`, `reduce_mean`, `reduce_max`, `reduce_min`, `reduce_prod`
+  (all-element -> rank-0); `sum_axis`, `mean_axis`, `max_axis`, `min_axis` (remove axis,
+  negative axes allowed)
+- Indexing: `at(indices)` (negative indices allowed), `slice(starts, sizes)`, `row(i)`,
+  `concat(other, axis)`
+- Comparison: `all_equal`, `all_close(rtol, atol)`
+
+Build:
+```bash
+axc build bcl/src/Tensor/Tensor.axproj
+```
+Outputs `bcl/src/Tensor/bin/Axiom.BCL.Tensor.{ll,obj,lib}` (the library is independent
+of the CSV/DataFrame/Stats BCL layers).
+
+Demo/test projects: `demo/TensorAxiom/TensorDemo.axproj` (AXIOM library referencing this
+project and exporting VB-friendly wrappers plus an AXIOM selfcheck) and
+`demo/VbTensorDemo/VbTensorDemo.vbproj` (VB.NET consumer verifying creation, broadcasting,
+elementwise/unary ops, matmul, transpose/reshape, reductions, slicing/concat, softmax,
+broadcast bias + MLP forward pass, and FP32 rounding semantics).
