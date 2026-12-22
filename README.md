@@ -37,3 +37,31 @@ Reference from another AXIOM project (`*.axproj`):
 Referenced BCL projects are built automatically when their `.lib` is missing or stale.
 File I/O used by the BCL is provided by the standard library (`read_file`, `write_file`,
 `file_exists?`).
+
+### `src/DataFrame` — `Axiom.BCL.DataFrame`
+R-like tabular DataFrame built on `Axiom.BCL.Csv` (references `../Csv/Csv.axproj`).
+A DataFrame value is represented as `(Tuple (Vec Str) (Vec (Vec Str)))`:
+`field 0` = ordered column names (header), `field 1` = data rows (row-major text cells).
+All manipulation operations return new independent DataFrames (input is not mutated).
+
+Public AXIOM API:
+- Constructors / CSV IO: `df_new`, `df_from_table`, `df_from_csv`, `df_from_csv_delim`,
+  `df_from_csv_text`, `df_from_csv_text_delim`, `df_to_table`, `df_to_csv`, `df_to_csv_delim`,
+  `df_to_csv_text`, `df_to_csv_text_delim`
+- Shape / metadata: `df_nrow`, `df_ncol`, `df_colnames`, `df_rows`, `df_col_index`, `df_has_col`
+- Access: `df_col`, `df_col_by_name`, `df_row`, `df_cell`, `df_cell_by_name`
+- Typed columns: `df_col_f64`, `df_col_f64_by_name`, `df_col_int`, `df_col_int_by_name`
+- Numeric summaries: `df_col_sum_f64`, `df_col_mean_f64`, `df_col_min_f64`, `df_col_max_f64`
+- Manipulation: `df_select`, `df_drop_col`, `df_rename_col`, `df_mutate_col`, `df_mutate_f64`,
+  `df_filter`, `df_arrange_f64`, `df_arrange_str`, `df_head`, `df_slice_rows`
+- Grouping: `df_group_count`, `df_group_mean_f64`
+
+Build:
+```bash
+axc build bcl/src/DataFrame/DataFrame.axproj
+```
+Outputs `bcl/src/DataFrame/bin/Axiom.BCL.DataFrame.{ll,obj,lib}` (automatically builds the referenced CSV static library if needed).
+
+Demo/test projects: `demo/DataFrameAxiom/DataFrameDemo.axproj` (AXIOM library referencing this project)
+and `demo/VbDataFrameDemo/VbDataFrameDemo.vbproj` (VB.NET consumer testing DataFrame operations on
+`demo/bezdekIris.csv`).
