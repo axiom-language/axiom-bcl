@@ -1,0 +1,121 @@
+; AXIOM BCL: MLP (multilayer perceptron) library built on Axiom.BCL.Tensor.
+;
+; Architecture: input [batch, in_dim] -> dense(W1, b1) -> hidden activation
+;               -> dense(W2, b2) -> softmax -> probabilities [batch, out_dim].
+;   hidden_act: 0 = tanh, 1 = sigmoid.
+;   Loss: softmax cross-entropy (mean over batch).
+;   Training: full-batch gradient descent via backpropagation (mlp_fit / mlp_train_step).
+;
+; MlpModel = (Tuple F64Tensor F64Tensor F64Tensor F64Tensor Int)
+;   field 0: W1 (shape [in_dim, hidden_dim])
+;   field 1: b1 (shape [hidden_dim])
+;   field 2: W2 (shape [hidden_dim, out_dim])
+;   field 3: b2 (shape [out_dim])
+;   field 4: hidden_act (0 = tanh, 1 = sigmoid)
+; where F64Tensor = (Tuple (Vec Int) (Vec F64)).
+;
+; Deterministic initialization uses a caller-supplied seed (LCG PRNG) with
+; Xavier-uniform weights and zero biases. All forward/backward math is expressed
+; with Axiom.BCL.Tensor operators (matmul, transpose, broadcast add/mul/sub,
+; softmax, tanh/sigmoid, cross-entropy reductions).
+;
+; Traps (panic): non-positive dimensions, invalid activation code, rank/shape
+; mismatches, empty batch, out-of-range labels, negative epochs.
+
+(use coll [vec len push! range])
+(use math [sqrt exp log abs])
+
+; ---------------------------------------------------------------------
+; Deterministic PRNG (LCG modulo 2^31; values stay inside signed 64-bit)
+; ---------------------------------------------------------------------
+
+(defn mlp_rng_next (state Int) -> (Tuple Int Int)
+  (let ((ns (mod (+ (* state 1103515245) 12345) 2147483648)))
+    (tuple ns (div ns 65536))))
+
+; ---------------------------------------------------------------------
+; Model initialization and accessors
+; ---------------------------------------------------------------------
+
+(defn mlp_model_init (in_dim Int) (hidden_dim Int) (out_dim Int) (hidden_act Int) (seed Int) -> (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)
+  (when (or (<= in_dim 0) (<= hidden_dim 0) (<= out_dim 0))
+    (panic "mlp_model_init: dimensions must be positive"))
+  (when (or (< hidden_act 0) (> hidden_act 1))
+    (panic "mlp_model_init: hidden_act must be 0 (tanh) or 1 (sigmoid)"))
+  (let ((lim1 (sqrt (/ 6.0 (toF64 (+ in_dim hidden_dim)))))
+        (lim2 (sqrt (/ 6.0 (toF64 (+ hidden_dim out_dim)))))
+        (w1_flat (Vec F64) (vec))
+        (w2_flat (Vec F64) (vec)))
+    (let ((st1 (loop ((i 0) (s (mod seed 2147483648)))
+                 (if (= i (* in_dim hidden_dim))
+                     s
+                     (let ((nxt (mlp_rng_next s)))
+                       (let ((u (- (* (/ (toF64 (at nxt 1)) 32768.0) 2.0) 1.0)))
+                         (push! w1_flat (* lim1 u))
+                         (recur (+ i 1) (at nxt 0))))))))
+      (let ((st2 (loop ((i 0) (s st1)))
+                   (if (= i (* hidden_dim out_dim))
+                       s
+                       (let ((nxt (mlp_rng_next s)))
+                         (let ((u (- (* (/ (toF64 (at nxt 1)) 32768.0) 2.0) 1.0)))
+                           (push! w2_flat (* lim2 u))
+                           (recur (+ i 1) (at nxt 0))))))))
+        (tuple (tensor_f64_new [in_dim hidden_dim] w1_flat)
+               (tensor_f64_zeros [hidden_dim])
+               (tensor_f64_new [hidden_dim out_dim] w2_flat)
+               (tensor_f64_zeros [out_dim])
+               hidden_act))))
+
+(defn mlp_w1 (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) -> (Tuple (Vec Int) (Vec F64))
+  (at model 0))
+
+(defn mlp_b1 (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) -> (Tuple (Vec Int) (Vec F64))
+  (at model 1))
+
+(defn mlp_w2 (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) -> (Tuple (Vec Int) (Vec F64))
+  (at model 2))
+
+(defn mlp_b2 (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) -> (Tuple (Vec Int) (Vec F64))
+  (at model 3))
+
+(defn mlp_hidden_act (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) -> Int
+  (at model 4))
+
+; ---------------------------------------------------------------------
+; Forward pass helpers
+; ---------------------------------------------------------------------
+
+(defn mlp_apply_hidden (z (Tuple (Vec Int) (Vec F64))) (act Int) -> (Tuple (Vec Int) (Vec F64))
+  (if (= act 0)
+      (tensor_f64_tanh z)
+      (tensor_f64_sigmoid z)))
+
+(defn mlp_hidden_derivative (a (Tuple (Vec Int) (Vec F64))) (act Int) -> (Tuple (Vec Int) (Vec F64))
+  (let ((one (tensor_f64_ones (tensor_f64_shape a))))
+    (if (= act 0)
+        (tensor_f64_sub one (tensor_f64_mul a a))
+        (tensor_f64_mul a (tensor_f64_sub one a)))))
+
+(defn mlp_forward_cache (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64)))
+  -> (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)))
+  (let ((sx (tensor_f64_shape x)))
+    (when (not (= (len sx) 2))
+      (panic "mlp_forward: x must have rank 2 [batch, in_dim]"))
+    (when (= (at sx 0) 0)
+      (panic "mlp_forward: batch must be non-empty"))
+    (let ((w1 (mlp_w1 model))
+          (b1 (mlp_b1 model))
+          (w2 (mlp_w2 model))
+          (b2 (mlp_b2 model))
+          (act (mlp_hidden_act model)))
+      (let ((z1 (tensor_f64_add (tensor_f64_matmul x w1) b1)))
+        (let ((a1 (mlp_apply_hidden z1 act)))
+          (let ((logits (tensor_f64_add (tensor_f64_matmul a1 w2) b2)))
+            (let ((probs (tensor_f64_softmax logits)))
+              (tuple a1 logits probs))))))))
+
+(defn mlp_predict_proba (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (at (mlp_forward_cache model x) 2))
+
+(defn mlp_forward_logits (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (at (mlp_forward_cache model x) 1))
