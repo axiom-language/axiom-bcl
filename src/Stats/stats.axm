@@ -1,0 +1,252 @@
+; AXIOM BCL: statistics library (AXIOM-only static library).
+;
+; Implements:
+;   - descriptive statistics: stats_mean, stats_variance (sample, n-1), stats_sd
+;   - special functions: Lanczos log-gamma, regularized incomplete beta via continued fraction
+;   - Student's t distribution p-values: stats_t_pvalue_two_sided, stats_t_pvalue_one_sided
+;   - t-tests: stats_t_test_one_sample, stats_t_test_student (pooled/equal variance),
+;              stats_t_test_welch (unequal variance), stats_t_test_ind,
+;              stats_t_test_paired (paired differences)
+;     Each test returns (Tuple F64 F64 F64) = (t_statistic, two_sided_p_value, degrees_of_freedom)
+;   - Benjamini-Hochberg FDR: stats_fdr_bh(pvalues) -> adjusted p-values (same order as input)
+;   - DataFrame/CSV helpers: stats_t_test_df_groups, stats_t_test_csv_groups
+;     (uses the existing Axiom.BCL.DataFrame / Axiom.BCL.Csv static libraries)
+;
+; Traps (panic): empty/too-small samples, non-positive degrees of freedom, malformed numeric
+; columns, unknown columns/groups (via DataFrame helpers).
+
+(use coll [len vec map filter slice range])
+(use math [sqrt exp log abs])
+
+; ---------------------------------------------------------------------
+; Descriptive statistics
+; ---------------------------------------------------------------------
+
+(defn stats_mean (xs (Vec F64)) -> F64
+  (let ((n (len xs)))
+    (when (= n 0)
+      (panic "stats_mean: empty sample"))
+    (/ (sum xs) (toF64 n))))
+
+(defn stats_variance (xs (Vec F64)) -> F64
+  (let ((n (len xs)))
+    (when (< n 2)
+      (panic "stats_variance: at least 2 values are required"))
+    (let ((mean_val (stats_mean xs)))
+      (let ((ss (loop ((i 0) (acc 0.0))
+                  (if (= i n)
+                      acc
+                      (let ((d (- (at xs i) mean_val)))
+                        (recur (+ i 1) (+ acc (* d d))))))))
+        (/ ss (toF64 (- n 1)))))))
+
+(defn stats_sd (xs (Vec F64)) -> F64
+  (sqrt (stats_variance xs)))
+
+; ---------------------------------------------------------------------
+; Special functions: log-gamma (Lanczos) and regularized incomplete beta
+; ---------------------------------------------------------------------
+
+(defn stats_lgamma (x F64) -> F64
+  (when (<= x 0.0)
+    (panic "stats_lgamma: argument must be positive"))
+  (let ((xx (if (< x 0.5) (+ x 1.0) x))
+        (shift (if (< x 0.5) (- 0.0 (log x)) 0.0))
+        (z (- xx 1.0))
+        (coefs [0.99999999999980993
+                676.5203681218851
+                -1259.1392167224028
+                771.32342877765313
+                -176.61502916214059
+                12.507343278686905
+                -0.13857109526572012
+                9.9843695780195716e-6
+                1.5056327351493116e-7]))
+    (let ((series (loop ((i 1) (acc (at coefs 0)))
+                    (if (= i 9)
+                        acc
+                        (let ((ci (at coefs i)))
+                          (recur (+ i 1) (+ acc (/ ci (+ z (toF64 i))))))))))
+      (let ((tt (+ z 7.5)))
+        (+ shift
+           (- (* (+ z 0.5) (log tt)) tt)
+           (* 0.5 (log (* 2.0 pi)))
+           (log series))))))
+
+(defn stats_safe_den (v F64) -> F64
+  (if (< (abs v) 1.0e-300) 1.0e-300 v))
+
+(defn stats_betacf (a F64) (b F64) (x F64) -> F64
+  (let ((qab (+ a b))
+        (qap (+ a 1.0))
+        (qam (- a 1.0)))
+    (let ((d0 (- 1.0 (/ (* qab x) qap))))
+      (let ((d1 (/ 1.0 (stats_safe_den d0)))
+            (c1 1.0)
+            (h1 (/ 1.0 (stats_safe_den d0))))
+        (loop ((m 1) (c c1) (d d1) (h h1))
+          (if (> m 200)
+              h
+              (let ((m2 (toF64 (* 2 m)))
+                    (mf (toF64 m)))
+                (let ((aa (/ (* (* mf (- b mf)) x)
+                             (* (+ qam m2) (+ a m2)))))
+                  (let ((d_tmp (+ 1.0 (* aa d))))
+                    (let ((d_a (/ 1.0 (stats_safe_den d_tmp)))
+                          (c_a (stats_safe_den (+ 1.0 (/ aa c)))))
+                      (let ((h_a (* h d_a c_a)))
+                        (let ((aa2 (/ (- 0.0 (* (* (+ a mf) (+ qab mf)) x))
+                                      (* (+ a m2) (+ qap m2)))))
+                          (let ((d_tmp2 (+ 1.0 (* aa2 d_a))))
+                            (let ((d_b (/ 1.0 (stats_safe_den d_tmp2)))
+                                  (c_b (stats_safe_den (+ 1.0 (/ aa2 c_a)))))
+                              (let ((del (* d_b c_b)))
+                                (let ((h_b (* h_a del)))
+                                  (if (< (abs (- del 1.0)) 3.0e-14)
+                                      h_b
+                                      (recur (+ m 1) c_b d_b h_b))))))))))))))))))
+
+(defn stats_betai (a F64) (b F64) (x F64) -> F64
+  (cond
+    ((<= x 0.0) 0.0)
+    ((>= x 1.0) 1.0)
+    (else
+     (let ((ln_bt (+ (- (stats_lgamma (+ a b)) (stats_lgamma a))
+                     (- (stats_lgamma b))
+                     (* a (log x))
+                     (* b (log (- 1.0 x))))))
+       (let ((bt (exp ln_bt)))
+         (if (< x (/ (+ a 1.0) (+ a b 2.0)))
+             (/ (* bt (stats_betacf a b x)) a)
+             (- 1.0 (/ (* bt (stats_betacf b a (- 1.0 x))) b))))))))
+
+; ---------------------------------------------------------------------
+; Student's t distribution p-values
+; ---------------------------------------------------------------------
+
+(defn stats_t_pvalue_two_sided (t_stat F64) (df F64) -> F64
+  (when (<= df 0.0)
+    (panic "stats_t_pvalue_two_sided: degrees of freedom must be positive"))
+  (let ((x (/ df (+ df (* t_stat t_stat)))))
+    (stats_betai (* 0.5 df) 0.5 x)))
+
+(defn stats_t_pvalue_one_sided (t_stat F64) (df F64) -> F64
+  (let ((half (* 0.5 (stats_t_pvalue_two_sided t_stat df))))
+    (if (>= t_stat 0.0)
+        half
+        (- 1.0 half))))
+
+; ---------------------------------------------------------------------
+; t-tests (return (Tuple t_statistic p_value_two_sided df))
+; ---------------------------------------------------------------------
+
+(defn stats_t_test_one_sample (xs (Vec F64)) (mu0 F64) -> (Tuple F64 F64 F64)
+  (let ((n (len xs)))
+    (when (< n 2)
+      (panic "stats_t_test_one_sample: at least 2 values are required"))
+    (let ((m (stats_mean xs))
+          (v (stats_variance xs))
+          (df (toF64 (- n 1)))
+          (se (sqrt (/ v (toF64 n)))))
+      (let ((t_val (/ (- m mu0) se)))
+        (tuple t_val (stats_t_pvalue_two_sided t_val df) df)))))
+
+(defn stats_t_test_student (a (Vec F64)) (b (Vec F64)) -> (Tuple F64 F64 F64)
+  (let ((n1 (len a))
+        (n2 (len b)))
+    (when (or (< n1 2) (< n2 2))
+      (panic "stats_t_test_student: each sample needs at least 2 values"))
+    (let ((m1 (stats_mean a))
+          (m2 (stats_mean b))
+          (v1 (stats_variance a))
+          (v2 (stats_variance b)))
+      (let ((df_int (- (+ n1 n2) 2)))
+        (let ((sp2 (/ (+ (* (toF64 (- n1 1)) v1)
+                         (* (toF64 (- n2 1)) v2))
+                      (toF64 df_int))))
+          (let ((se (sqrt (* sp2 (+ (/ 1.0 (toF64 n1)) (/ 1.0 (toF64 n2)))))))
+            (let ((t_val (/ (- m1 m2) se))
+                  (df (toF64 df_int)))
+              (tuple t_val (stats_t_pvalue_two_sided t_val df) df))))))))
+
+(defn stats_t_test_welch (a (Vec F64)) (b (Vec F64)) -> (Tuple F64 F64 F64)
+  (let ((n1 (len a))
+        (n2 (len b)))
+    (when (or (< n1 2) (< n2 2))
+      (panic "stats_t_test_welch: each sample needs at least 2 values"))
+    (let ((m1 (stats_mean a))
+          (m2 (stats_mean b))
+          (v1 (stats_variance a))
+          (v2 (stats_variance b)))
+      (let ((s1 (/ v1 (toF64 n1)))
+            (s2 (/ v2 (toF64 n2))))
+        (let ((se2 (+ s1 s2)))
+          (let ((t_val (/ (- m1 m2) (sqrt se2)))
+                (df (/ (* se2 se2)
+                       (+ (/ (* s1 s1) (toF64 (- n1 1)))
+                          (/ (* s2 s2) (toF64 (- n2 1)))))))
+            (tuple t_val (stats_t_pvalue_two_sided t_val df) df)))))))
+
+(defn stats_t_test_ind (a (Vec F64)) (b (Vec F64)) (equal_var Bool) -> (Tuple F64 F64 F64)
+  (if equal_var
+      (stats_t_test_student a b)
+      (stats_t_test_welch a b)))
+
+(defn stats_t_test_paired (a (Vec F64)) (b (Vec F64)) -> (Tuple F64 F64 F64)
+  (let ((n (len a)))
+    (when (< n 2)
+      (panic "stats_t_test_paired: at least 2 paired observations are required"))
+    (when (!= n (len b))
+      (panic "stats_t_test_paired: paired samples must have equal length"))
+    (let ((diffs (for_collect (i (range 0 n))
+                   (- (at a i) (at b i)))))
+      (stats_t_test_one_sample diffs 0.0))))
+
+; ---------------------------------------------------------------------
+; Benjamini-Hochberg FDR adjustment (returns adjusted p-values in input order)
+; ---------------------------------------------------------------------
+
+(defn stats_fdr_bh (pvalues (Vec F64)) -> (Vec F64)
+  (let ((m (len pvalues))
+        (adj (vec m 0.0)))
+    (if (= m 0)
+        adj
+        (let ((order (for_collect (i (range 0 m)) i)))
+          (let ((cmpf (fn ((i Int) (j Int))
+                        (let ((c (cmp (at pvalues i) (at pvalues j))))
+                          (if (= c Eq) (cmp i j) c)))))
+            (let ((sorted (sort_by cmpf order)))
+              (for (r (range 0 m))
+                (let ((p (at pvalues (at sorted r)))
+                      (rank (toF64 (+ r 1)))
+                      (q (* p (/ (toF64 m) rank))))
+                  (set! (at adj r) (if (> q 1.0) 1.0 q))))
+              (when (> m 1)
+                (for (k (range (- m 1) 0 -1))
+                  (let ((qk (at adj k))
+                        (qprev (at adj (- k 1))))
+                    (when (> qprev qk)
+                      (set! (at adj (- k 1)) qk)))))
+              (let ((result (vec m 0.0)))
+                (for (r (range 0 m))
+                  (set! (at result (at sorted r)) (at adj r)))
+                result)))))))
+
+; ---------------------------------------------------------------------
+; DataFrame / CSV convenience helpers
+; ---------------------------------------------------------------------
+
+(defn stats_t_test_df_groups (df (Tuple (Vec Str) (Vec (Vec Str))))
+                             (value_col Int) (group_col Int)
+                             (group_a Str) (group_b Str) (equal_var Bool) -> (Tuple F64 F64 F64)
+  (let ((sub_a (df_filter df (fn (row) (= (at row group_col) group_a))))
+        (sub_b (df_filter df (fn (row) (= (at row group_col) group_b)))))
+    (let ((va (df_col_f64 sub_a value_col))
+          (vb (df_col_f64 sub_b value_col)))
+      (if equal_var
+          (stats_t_test_student va vb)
+          (stats_t_test_welch va vb)))))
+
+(defn stats_t_test_csv_groups (path Str) (value_col Int) (group_col Int)
+                              (group_a Str) (group_b Str) (equal_var Bool) -> (Tuple F64 F64 F64)
+  (stats_t_test_df_groups (df_from_csv path) value_col group_col group_a group_b equal_var))

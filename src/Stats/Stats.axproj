@@ -1,0 +1,34 @@
+{
+  "$schema": "https://axiom-lang.local/schema/axproj-1.0.json",
+  "name": "Axiom.BCL.Stats",
+  "version": "1.0.0",
+  "description": "AXIOM-only BCL statistics library: Student/Welch/paired t-tests, t-distribution p-values and Benjamini-Hochberg FDR adjusted p-values, with DataFrame/CSV convenience helpers.",
+  "author": "AXIOM BCL",
+  "outputType": "staticLibrary",
+  "outputName": "Axiom.BCL.Stats",
+  "outputDirectory": "bin",
+  "targetTriple": "x86_64-pc-windows-msvc",
+  "sources": {
+    "include": [ "**/*.axm" ],
+    "exclude": [ "bin/**", "obj/**" ]
+  },
+  "references": [ "../DataFrame/DataFrame.axproj" ],
+  "exports": [
+    "stats_mean",
+    "stats_variance",
+    "stats_sd",
+    "stats_lgamma",
+    "stats_betacf",
+    "stats_betai",
+    "stats_t_pvalue_two_sided",
+    "stats_t_pvalue_one_sided",
+    "stats_t_test_one_sample",
+    "stats_t_test_student",
+    "stats_t_test_welch",
+    "stats_t_test_ind",
+    "stats_t_test_paired",
+    "stats_fdr_bh",
+    "stats_t_test_df_groups",
+    "stats_t_test_csv_groups"
+  ]
+}
