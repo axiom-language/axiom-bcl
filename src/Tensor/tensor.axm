@@ -371,7 +371,7 @@
             (when (not (= total n))
               (panic (fmt "tensor_f64_reshape: cannot reshape {} elements into shape of size {}" n total)))
             (let ((da (at a 1)))
-              (tuple resolved (slice da 0 (len da))))))))))
+              (tuple resolved (slice da 0 (len da)))))))))
 
 ; ---------------------------------------------------------------------
 ; FP64 tensor: reductions
@@ -646,3 +646,64 @@
                 (for (k (range 0 last))
                   (set! (at out (+ base k)) (/ (at out (+ base k)) s)))))))
         (tuple (tensor_shape_copy sa) out)))))
+
+; ---------------------------------------------------------------------
+; FP64 tensor: public operators
+; ---------------------------------------------------------------------
+
+(defn tensor_f64_add (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 0))
+
+(defn tensor_f64_sub (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 1))
+
+(defn tensor_f64_mul (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 2))
+
+(defn tensor_f64_div (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 3))
+
+(defn tensor_f64_maximum (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 4))
+
+(defn tensor_f64_minimum (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 5))
+
+(defn tensor_f64_pow (a (Tuple (Vec Int) (Vec F64))) (b (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_binary a b 6))
+
+(defn tensor_f64_neg (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 0))
+
+(defn tensor_f64_abs (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 1))
+
+(defn tensor_f64_sqrt (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 2))
+
+(defn tensor_f64_exp (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 3))
+
+(defn tensor_f64_log (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 4))
+
+(defn tensor_f64_sin (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 5))
+
+(defn tensor_f64_cos (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 6))
+
+(defn tensor_f64_square (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 7))
+
+(defn tensor_f64_reciprocal (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 8))
+
+(defn tensor_f64_relu (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 9))
+
+(defn tensor_f64_sigmoid (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 10))
+
+(defn tensor_f64_tanh (a (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (tensor_f64_unary a 11))
