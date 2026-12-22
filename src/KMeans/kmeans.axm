@@ -1,0 +1,230 @@
+; AXIOM BCL: K-Means clustering library built on Axiom.BCL.Tensor.
+;
+; Data representation:
+;   X          = F64Tensor (Tuple (Vec Int) (Vec F64)) with shape [n d] (row-major)
+;   centroids  = F64Tensor with shape [k d]
+;   KMeansResult = (Tuple (Vec Int) (Vec F64) F64 Int)
+;     field 0: labels (Vec Int) length n, cluster index in [0, k)
+;     field 1: final centroids flat row-major (Vec F64) length k*d
+;     field 2: inertia = sum_i squared_distance(x_i, centroid[label_i])
+;     field 3: iterations performed (1..max_iters; for converged runs it is the
+;              iteration where assignments stopped changing)
+;
+; The core squared-distance step uses tensor broadcasting:
+;   reshape(X, [n 1 d]) - reshape(C, [1 k d]) -> square -> sum_axis 2 => [n k].
+; Centroid updates use tensor masks and reductions (multiply X by a column mask,
+; sum_axis 0, scale by 1/count). k-means++ initialization uses a deterministic
+; LCG PRNG seeded by the caller, so identical inputs/seed yield identical output.
+;
+; Traps (panic): invalid ranks/shapes, k out of [1, n], empty input or
+; max_iters < 1, mismatched vector lengths, out-of-range labels.
+
+(use coll [vec len push! slice range])
+(use math [sqrt abs])
+
+; ---------------------------------------------------------------------
+; Deterministic PRNG (LCG modulo 2^31; values stay inside signed 64-bit)
+; ---------------------------------------------------------------------
+
+(defn kmeans_rng_next (state Int) -> (Tuple Int Int)
+  (let ((ns (mod (+ (* state 1103515245) 12345) 2147483648)))
+    (tuple ns (div ns 65536))))
+
+; ---------------------------------------------------------------------
+; Small helpers
+; ---------------------------------------------------------------------
+
+(defn kmeans_labels_equal (a (Vec Int)) (b (Vec Int)) -> Bool
+  (if (not (= (len a) (len b)))
+      false
+      (loop ((i 0))
+        (if (= i (len a))
+            true
+            (if (= (at a i) (at b i))
+                (recur (+ i 1))
+                false)))))
+
+(defn kmeans_row_min_dist (dists (Tuple (Vec Int) (Vec F64))) (row Int) (cols Int) -> F64
+  (loop ((j 1) (best (tensor_f64_at dists [row 0])))
+    (if (= j cols)
+        best
+        (let ((v (tensor_f64_at dists [row j])))
+          (recur (+ j 1) (if (< v best) v best))))))
+
+(defn kmeans_min_distances (dists (Tuple (Vec Int) (Vec F64))) (n Int) (cols Int) -> (Vec F64)
+  (let ((out (Vec F64) (vec)))
+    (for (i (range 0 n))
+      (push! out (kmeans_row_min_dist dists i cols)))
+    out))
+
+(defn kmeans_choose_weighted (weights (Vec F64)) (total F64) (r F64) -> Int
+  (let ((n (len weights))
+        (target (* r total)))
+    (loop ((i 0) (acc 0.0))
+      (if (= i (- n 1))
+          i
+          (let ((na (+ acc (at weights i))))
+            (if (>= na target)
+                i
+                (recur (+ i 1) na)))))))
+
+; ---------------------------------------------------------------------
+; Tensor squared distances and assignment
+; ---------------------------------------------------------------------
+
+(defn kmeans_dist2 (x (Tuple (Vec Int) (Vec F64))) (centroids (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (let ((sx (tensor_f64_shape x))
+        (sc (tensor_f64_shape centroids)))
+    (when (not (= (len sx) 2))
+      (panic "kmeans_dist2: x must have rank 2 [n d]"))
+    (when (not (= (len sc) 2))
+      (panic "kmeans_dist2: centroids must have rank 2 [k d]"))
+    (let ((n (at sx 0))
+          (d (at sx 1))
+          (k (at sc 0))
+          (dc (at sc 1)))
+      (when (or (< n 1) (< d 1) (< k 1))
+        (panic "kmeans_dist2: dimensions must be positive"))
+      (when (not (= d dc))
+        (panic (fmt "kmeans_dist2: dimension mismatch ({} vs {})" d dc)))
+      (let ((x3 (tensor_f64_reshape x [n 1 d]))
+            (c3 (tensor_f64_reshape centroids [1 k d])))
+        (let ((diff (tensor_f64_sub x3 c3)))
+          (tensor_f64_sum_axis (tensor_f64_square diff) 2))))))
+
+(defn kmeans_argmin_row (dists (Tuple (Vec Int) (Vec F64))) (row Int) (k Int) -> Int
+  (loop ((j 1) (best_j 0) (best_v (tensor_f64_at dists [row 0])))
+    (if (= j k)
+        best_j
+        (let ((v (tensor_f64_at dists [row j])))
+          (if (< v best_v)
+              (recur (+ j 1) j v)
+              (recur (+ j 1) best_j best_v))))))
+
+(defn kmeans_assign (x (Tuple (Vec Int) (Vec F64))) (centroids (Tuple (Vec Int) (Vec F64))) -> (Vec Int)
+  (let ((sx (tensor_f64_shape x))
+        (sc (tensor_f64_shape centroids)))
+    (when (not (= (len sx) 2))
+      (panic "kmeans_assign: x must have rank 2 [n d]"))
+    (when (not (= (len sc) 2))
+      (panic "kmeans_assign: centroids must have rank 2 [k d]"))
+    (let ((n (at sx 0))
+          (d (at sx 1))
+          (k (at sc 0))
+          (dc (at sc 1)))
+      (when (or (< n 1) (< d 1) (< k 1))
+        (panic "kmeans_assign: dimensions must be positive"))
+      (when (not (= d dc))
+        (panic (fmt "kmeans_assign: dimension mismatch ({} vs {})" d dc)))
+      (let ((dists (kmeans_dist2 x centroids))
+            (labels (Vec Int) (vec)))
+        (for (i (range 0 n))
+          (push! labels (kmeans_argmin_row dists i k)))
+        labels))))
+
+(defn kmeans_inertia (x (Tuple (Vec Int) (Vec F64))) (centroids (Tuple (Vec Int) (Vec F64))) (labels (Vec Int)) -> F64
+  (let ((sx (tensor_f64_shape x))
+        (sc (tensor_f64_shape centroids)))
+    (when (not (= (len sx) 2))
+      (panic "kmeans_inertia: x must have rank 2 [n d]"))
+    (when (not (= (len sc) 2))
+      (panic "kmeans_inertia: centroids must have rank 2 [k d]"))
+    (let ((n (at sx 0))
+          (d (at sx 1))
+          (k (at sc 0))
+          (dc (at sc 1)))
+      (when (or (< n 1) (< d 1) (< k 1))
+        (panic "kmeans_inertia: dimensions must be positive"))
+      (when (not (= d dc))
+        (panic (fmt "kmeans_inertia: dimension mismatch ({} vs {})" d dc)))
+      (when (not (= (len labels) n))
+        (panic "kmeans_inertia: labels length must equal n"))
+      (let ((dists (kmeans_dist2 x centroids)))
+        (loop ((i 0) (acc 0.0))
+          (if (= i n)
+              acc
+              (let ((lbl (at labels i)))
+              (when (or (< lbl 0) (>= lbl k))
+                (panic "kmeans_inertia: label out of range"))
+              (recur (+ i 1) (+ acc (tensor_f64_at dists [i lbl]))))))))))
+
+(defn kmeans_update_centroids (x (Tuple (Vec Int) (Vec F64))) (labels (Vec Int)) (k Int) (old_centroids (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
+  (let ((sx (tensor_f64_shape x))
+        (so (tensor_f64_shape old_centroids)))
+    (when (not (= (len sx) 2))
+      (panic "kmeans_update_centroids: x must have rank 2 [n d]"))
+    (when (not (= (len so) 2))
+      (panic "kmeans_update_centroids: centroids must have rank 2 [k d]"))
+    (let ((n (at sx 0))
+          (d (at sx 1))
+          (kold (at so 0))
+          (dold (at so 1)))
+      (when (or (< n 1) (< d 1) (< k 1))
+        (panic "kmeans_update_centroids: dimensions must be positive"))
+      (when (or (not (= k kold)) (not (= d dold)))
+        (panic "kmeans_update_centroids: centroid shape mismatch"))
+      (when (not (= (len labels) n))
+        (panic "kmeans_update_centroids: labels length must equal n"))
+      (for (i (range 0 n))
+        (when (or (< (at labels i) 0) (>= (at labels i) k))
+          (panic "kmeans_update_centroids: label out of range")))
+      (let ((new_flat (Vec F64) (vec)))
+        (for (j (range 0 k))
+          (let ((cnt (loop ((i 0) (c 0))
+                       (if (= i n)
+                           c
+                           (recur (+ i 1) (if (= (at labels i) j) (+ c 1) c))))))
+            (if (= cnt 0)
+                (let ((row (tensor_f64_to_vec (tensor_f64_row old_centroids j))))
+                  (for (t (range 0 d))
+                    (push! new_flat (at row t))))
+                (let ((mask (Vec F64) (vec)))
+                  (for (i (range 0 n))
+                    (push! mask (if (= (at labels i) j) 1.0 0.0)))
+                  (let ((mask_t (tensor_f64_reshape (tensor_f64_vector mask) [n 1])))
+                    (let ((weighted (tensor_f64_mul x mask_t)))
+                      (let ((col_sum (tensor_f64_sum_axis weighted 0)))
+                        (let ((scaled (tensor_f64_mul col_sum (tensor_f64_scalar (/ 1.0 (toF64 cnt))))))
+                          (let ((row (tensor_f64_to_vec scaled)))
+                            (for (t (range 0 d))
+                              (push! new_flat (at row t))))))))))))
+        (tensor_f64_new [k d] new_flat)))))
+
+(defn kmeans_kmeanspp_init (x (Tuple (Vec Int) (Vec F64))) (k Int) (seed Int) -> (Tuple (Vec Int) (Vec F64))
+  (let ((sx (tensor_f64_shape x)))
+    (when (not (= (len sx) 2))
+      (panic "kmeans_kmeanspp_init: x must have rank 2 [n d]"))
+    (let ((n (at sx 0))
+          (d (at sx 1)))
+      (when (or (< n 1) (< d 1))
+        (panic "kmeans_kmeanspp_init: dimensions must be positive"))
+      (when (or (< k 1) (> k n))
+        (panic "kmeans_kmeanspp_init: k must be in [1, n]"))
+      (let ((xflat (tensor_f64_to_vec x))
+            (first_state (kmeans_rng_next (mod seed 2147483648)))
+            (st0 (at first_state 0))
+            (r0 (at first_state 1)))
+        (let ((idx0 (toInt (floor (* (/ (toF64 r0) 32768.0) (toF64 n))))))
+          (let ((cent (Vec F64) (vec)))
+            (for (t (range 0 d))
+              (push! cent (at xflat (+ (* idx0 d) t))))
+            (loop ((c 1) (state st0))
+              (if (= c k)
+                  (tensor_f64_new [k d] cent)
+                  (let ((cur (tensor_f64_new [c d] (slice cent 0 (* c d))))
+                        (dists (kmeans_dist2 x cur)))
+                    (let ((weights (kmeans_min_distances dists n c)))
+                      (let ((total (loop ((i 0) (s 0.0))
+                                     (if (= i n)
+                                         s
+                                         (recur (+ i 1) (+ s (at weights i)))))))
+                        (let ((nxt (kmeans_rng_next state))
+                              (ns (at nxt 0))
+                              (rr (at nxt 1)))
+                          (let ((pick (if (<= total 0.0)
+                                          (mod c n)
+                                          (kmeans_choose_weighted weights total (/ (toF64 rr) 32768.0)))))
+                            (for (t (range 0 d))
+                              (push! cent (at xflat (+ (* pick d) t))))
+                            (recur (+ c 1) ns))))))))))))
+)))

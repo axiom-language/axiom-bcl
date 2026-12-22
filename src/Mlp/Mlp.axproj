@@ -1,0 +1,33 @@
+{
+  "$schema": "https://axiom-lang.local/schema/axproj-1.0.json",
+  "name": "Axiom.BCL.Mlp",
+  "version": "1.0.0",
+  "description": "AXIOM-only BCL multilayer perceptron library built on Axiom.BCL.Tensor: single-hidden-layer MLP with tanh/sigmoid hidden activation, softmax cross-entropy loss, full-batch backpropagation training, prediction and accuracy.",
+  "author": "AXIOM BCL",
+  "outputType": "staticLibrary",
+  "outputName": "Axiom.BCL.Mlp",
+  "outputDirectory": "bin",
+  "targetTriple": "x86_64-pc-windows-msvc",
+  "sources": {
+    "include": [ "**/*.axm" ],
+    "exclude": [ "bin/**", "obj/**" ]
+  },
+  "exports": [
+    "mlp_model_init",
+    "mlp_w1",
+    "mlp_b1",
+    "mlp_w2",
+    "mlp_b2",
+    "mlp_hidden_act",
+    "mlp_predict_proba",
+    "mlp_forward_logits",
+    "mlp_one_hot",
+    "mlp_cross_entropy",
+    "mlp_loss",
+    "mlp_predict",
+    "mlp_accuracy",
+    "mlp_train_step",
+    "mlp_fit"
+  ],
+  "references": [ "../Tensor/Tensor.axproj" ]
+}
