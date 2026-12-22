@@ -1,0 +1,97 @@
+; AXIOM BCL: TensorFlow-like tensor library (AXIOM-only static library).
+;
+; Two tensor dtypes are provided, with identical operator suites:
+;   F64Tensor = (Tuple (Vec Int) (Vec F64)) : [shape, flat row-major data]
+;   F32Tensor = (Tuple (Vec Int) (Vec F32)) : [shape, flat row-major data]
+;
+; Tensors are immutable values (every operator returns a new tensor and copies
+; its shape/data), mirroring TensorFlow's functional tensor semantics. Shapes
+; are dimension vectors in row-major (C) order; rank-0 tensors are scalars with
+; an empty shape vector and one data element.
+;
+; Every public operator exists as tensor_f64_* and tensor_f32_* (see
+; bcl/README.md for the complete operator list). NumPy/TensorFlow-style
+; broadcasting is applied to all binary elementwise operators.
+;
+; Traps (panic): invalid shapes/dimensions, non-broadcastable operands, rank or
+; inner-dimension mismatches, out-of-range indices/slices/axes, empty reductions
+; (mean/max/min), zero arange step, reshape size mismatches.
+
+(use coll [vec len push! slice range])
+(use math [sqrt exp log sin cos abs])
+
+; ---------------------------------------------------------------------
+; Shape helpers (dtype-independent)
+; ---------------------------------------------------------------------
+
+(defn tensor_shape_size (shape (Vec Int)) -> Int
+  (loop ((d 0) (acc 1))
+    (if (= d (len shape))
+        acc
+        (let ((v (at shape d)))
+          (when (< v 0)
+            (panic "tensor: shape dimensions must be non-negative"))
+          (recur (+ d 1) (* acc v))))))
+
+(defn tensor_shape_copy (shape (Vec Int)) -> (Vec Int)
+  (slice shape 0 (len shape)))
+
+(defn tensor_shape_equal (a (Vec Int)) (b (Vec Int)) -> Bool
+  (if (not (= (len a) (len b)))
+      false
+      (loop ((i 0))
+        (if (= i (len a))
+            true
+            (if (= (at a i) (at b i))
+                (recur (+ i 1))
+                false)))))
+
+(defn tensor_shape_strides (shape (Vec Int)) -> (Vec Int)
+  (let ((rank (len shape))
+        (st (Vec Int) (vec rank 0)))
+    (loop ((d 0) (stride 1))
+      (if (= d rank)
+          st
+          (let ((idx (- (- rank 1) d)))
+            (set! (at st idx) stride)
+            (recur (+ d 1) (* stride (at shape idx))))))))
+
+(defn tensor_broadcast_shape (a_shape (Vec Int)) (b_shape (Vec Int)) -> (Vec Int)
+  (let ((ra (len a_shape))
+        (rb (len b_shape))
+        (r (if (> ra rb) ra rb))
+        (off_a (- r ra))
+        (off_b (- r rb))
+        (out (Vec Int) (vec)))
+    (for (d (range 0 r))
+      (let ((ia (- d off_a))
+            (ib (- d off_b))
+            (sa (if (< ia 0) 1 (at a_shape ia)))
+            (sb (if (< ib 0) 1 (at b_shape ib))))
+        (if (= sa sb)
+            (push! out sa)
+            (if (= sa 1)
+                (push! out sb)
+                (if (= sb 1)
+                    (push! out sa)
+                    (panic "tensor: shapes are not broadcast-compatible"))))))
+    out))
+
+(defn tensor_bcast_strides (shape (Vec Int)) (target (Vec Int)) -> (Vec Int)
+  (let ((rs (len shape))
+        (rt (len target))
+        (off (- rt rs))
+        (nat (tensor_shape_strides shape))
+        (out (Vec Int) (vec)))
+    (for (d (range 0 rt))
+      (if (< d off)
+          (push! out 0)
+          (let ((idx (- d off))
+                (s (at shape idx))
+                (t (at target d)))
+            (if (= s 1)
+                (push! out 0)
+                (if (= s t)
+                    (push! out (at nat idx))
+                    (panic "tensor: shapes are not broadcast-compatible"))))))
+    out))
