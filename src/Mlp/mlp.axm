@@ -53,7 +53,7 @@
                        (let ((u (- (* (/ (toF64 (at nxt 1)) 32768.0) 2.0) 1.0)))
                          (push! w1_flat (* lim1 u))
                          (recur (+ i 1) (at nxt 0))))))))
-      (let ((st2 (loop ((i 0) (s st1)))
+      (let ((st2 (loop ((i 0) (s st1))
                    (if (= i (* hidden_dim out_dim))
                        s
                        (let ((nxt (mlp_rng_next s)))
@@ -64,7 +64,7 @@
                (tensor_f64_zeros [hidden_dim])
                (tensor_f64_new [hidden_dim out_dim] w2_flat)
                (tensor_f64_zeros [out_dim])
-               hidden_act))))
+               hidden_act)))))
 
 (defn mlp_w1 (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) -> (Tuple (Vec Int) (Vec F64))
   (at model 0))
@@ -119,3 +119,122 @@
 
 (defn mlp_forward_logits (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) -> (Tuple (Vec Int) (Vec F64))
   (at (mlp_forward_cache model x) 1))
+
+; ---------------------------------------------------------------------
+; Labels, loss
+; ---------------------------------------------------------------------
+
+(defn mlp_one_hot (labels (Vec Int)) (classes Int) -> (Tuple (Vec Int) (Vec F64))
+  (when (< classes 1)
+    (panic "mlp_one_hot: classes must be positive"))
+  (let ((n (len labels))
+        (flat (Vec F64) (vec)))
+    (for (i (range 0 n))
+      (let ((lbl (at labels i)))
+        (when (or (< lbl 0) (>= lbl classes))
+          (panic "mlp_one_hot: label out of range"))
+        (for (c (range 0 classes))
+          (push! flat (if (= c lbl) 1.0 0.0)))))
+    (tensor_f64_new [n classes] flat)))
+
+(defn mlp_cross_entropy (probs (Tuple (Vec Int) (Vec F64))) (y (Tuple (Vec Int) (Vec F64))) -> F64
+  (let ((sp (tensor_f64_shape probs))
+        (sy (tensor_f64_shape y)))
+    (when (not (= (len sp) 2))
+      (panic "mlp_cross_entropy: probs must have rank 2"))
+    (when (not (= (len sy) 2))
+      (panic "mlp_cross_entropy: targets must have rank 2"))
+    (let ((batch (at sp 0))
+          (classes (at sp 1))
+          (batch_y (at sy 0))
+          (classes_y (at sy 1)))
+      (when (or (< batch 1) (< classes 1))
+        (panic "mlp_cross_entropy: dimensions must be positive"))
+      (when (or (not (= batch batch_y)) (not (= classes classes_y)))
+        (panic "mlp_cross_entropy: shape mismatch"))
+      (let ((eps_t (tensor_f64_full (tensor_f64_shape probs) 1.0e-12)))
+        (let ((clipped (tensor_f64_maximum probs eps_t)))
+          (let ((logp (tensor_f64_log clipped)))
+            (let ((prod (tensor_f64_mul y logp)))
+              (let ((s (tensor_f64_item (tensor_f64_reduce_sum prod))))
+                (/ (- s) (toF64 batch))))))))))
+
+(defn mlp_loss (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) (y (Tuple (Vec Int) (Vec F64))) -> F64
+  (mlp_cross_entropy (mlp_predict_proba model x) y))
+
+(defn mlp_argmax_row (probs (Tuple (Vec Int) (Vec F64))) (row Int) (classes Int) -> Int
+  (loop ((j 1) (best_j 0) (best_v (tensor_f64_at probs [row 0])))
+    (if (= j classes)
+        best_j
+        (let ((v (tensor_f64_at probs [row j])))
+          (if (> v best_v)
+              (recur (+ j 1) j v)
+              (recur (+ j 1) best_j best_v))))))
+
+(defn mlp_predict (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) -> (Vec Int)
+  (let ((probs (mlp_predict_proba model x)))
+    (let ((sp (tensor_f64_shape probs)))
+      (let ((n (at sp 0))
+            (classes (at sp 1)))
+        (let ((out (Vec Int) (vec)))
+          (for (i (range 0 n))
+            (push! out (mlp_argmax_row probs i classes)))
+          out)))))
+
+(defn mlp_accuracy (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) (labels (Vec Int)) -> F64
+  (let ((pred (mlp_predict model x)))
+    (let ((n (len labels)))
+      (when (not (= n (len pred)))
+        (panic "mlp_accuracy: labels length mismatch"))
+      (when (= n 0)
+        (panic "mlp_accuracy: empty labels"))
+      (let ((correct (loop ((i 0) (c 0))
+                       (if (= i n)
+                           c
+                           (recur (+ i 1) (if (= (at pred i) (at labels i)) (+ c 1) c))))))
+        (/ (toF64 correct) (toF64 n))))))
+
+; ---------------------------------------------------------------------
+; Training (full-batch gradient descent via backpropagation)
+; ---------------------------------------------------------------------
+
+(defn mlp_train_step (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) (y (Tuple (Vec Int) (Vec F64))) (lr F64) -> (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)
+  (let ((w1 (mlp_w1 model))
+        (b1 (mlp_b1 model))
+        (w2 (mlp_w2 model))
+        (b2 (mlp_b2 model))
+        (act (mlp_hidden_act model)))
+    (let ((sx (tensor_f64_shape x))
+          (sy (tensor_f64_shape y)))
+      (when (or (not (= (len sx) 2)) (not (= (len sy) 2)))
+        (panic "mlp_train_step: x and y must have rank 2"))
+      (when (not (= (at sx 0) (at sy 0)))
+        (panic "mlp_train_step: batch size mismatch between x and y"))
+      (let ((batch (at sx 0)))
+        (when (< batch 1)
+          (panic "mlp_train_step: batch must be non-empty"))
+        (let ((cache (mlp_forward_cache model x)))
+          (let ((a1 (at cache 0))
+                (probs (at cache 2)))
+            (let ((inv_batch (/ 1.0 (toF64 batch))))
+              (let ((dlogits (tensor_f64_mul (tensor_f64_sub probs y) (tensor_f64_scalar inv_batch))))
+                (let ((dw2 (tensor_f64_matmul (tensor_f64_transpose a1) dlogits))
+                      (db2 (tensor_f64_sum_axis dlogits 0)))
+                  (let ((da1 (tensor_f64_matmul dlogits (tensor_f64_transpose w2))))
+                    (let ((dz1 (tensor_f64_mul da1 (mlp_hidden_derivative a1 act))))
+                      (let ((dw1 (tensor_f64_matmul (tensor_f64_transpose x) dz1))
+                            (db1 (tensor_f64_sum_axis dz1 0)))
+                        (let ((lr_t (tensor_f64_scalar lr)))
+                          (tuple (tensor_f64_sub w1 (tensor_f64_mul dw1 lr_t))
+                                 (tensor_f64_sub b1 (tensor_f64_mul db1 lr_t))
+                                 (tensor_f64_sub w2 (tensor_f64_mul dw2 lr_t))
+                                 (tensor_f64_sub b2 (tensor_f64_mul db2 lr_t))
+                                 act))))))))))))))
+
+(defn mlp_fit (model (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)) (x (Tuple (Vec Int) (Vec F64))) (y (Tuple (Vec Int) (Vec F64))) (epochs Int) (lr F64) -> (Tuple (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) (Tuple (Vec Int) (Vec F64)) Int)
+  (when (< epochs 0)
+    (panic "mlp_fit: epochs must be non-negative"))
+  (loop ((e 0) (m model))
+    (if (= e epochs)
+        m
+        (recur (+ e 1) (mlp_train_step m x y lr)))))
