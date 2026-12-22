@@ -196,3 +196,40 @@ DataFrame, standardizes features with tensor ops, stratified 120/30 split, train
 returns metrics/confusion data) and `demo/VbMlpTensorDemo/VbMlpTensorDemo.vbproj` (VB.NET checks XOR
 selfcheck, loss decrease, accuracy, confusion matrix, probability normalization/argmax and determinism;
 4->16 tanh->3, 600 epochs, lr 0.5, seed 42 reaches ~98.3% train / ~96.7% test accuracy on the 120/30 split).
+
+## C/C++ headers and release publishing
+
+Every `library` / `staticLibrary` AXIOM project generates a C/C++ header
+`<outputDirectory>/<outputName>.h` alongside its `.lib` (disable with
+`"generateHeader": false`, or override the path with `"headerFile"`). The header has an
+include guard, `#include <stdbool.h>` / `<stdint.h>`, `extern "C"` guards for C++ and
+declares each exported C ABI symbol (`axm_fn_<name>`) with exact C parameter/return types:
+`Int`/`I64` -> `int64_t`, `F64` -> `double`, `F32` -> `float`, `Bool` -> `bool`,
+`Char`/`Ordering` -> `int32_t`, `Str` -> `const char*` (UTF-8), `(Arr F64)` -> `double*`,
+and dynamic heap values (`Tuple`, `Vec`, `List`, `Set`, `Map`, `Opt`, `Res`, `Ref`,
+closures, handles, `Bytes`, tensor/DataFrame objects) -> opaque `void*`.
+
+Publish all BCL static libraries and their headers to the distribution folders:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish-bcl.ps1
+```
+
+The script clears each `bcl/src/*/bin` output directory, rebuilds every BCL project in
+reference order with `axc`, copies generated `*.h` headers to `dist/include` and the
+corresponding `.lib` archives to `dist/lib`. Optional parameters: `-Axc <path-to-axc.exe>`,
+`-IncludeDir <dir>`, `-LibDir <dir>`.
+
+Example C usage (`dist/include/Axiom.BCL.Tensor.h` + `dist/lib/Axiom.BCL.Tensor.lib`):
+
+```c
+#include "Axiom.BCL.Tensor.h"
+
+int main(void) {
+    void* t = axm_fn_tensor_f64_scalar(2.5);
+    double v = axm_fn_tensor_f64_item(t);
+    void* s = axm_fn_tensor_f64_arange(1.0, 5.0, 1.0);
+    double sum = axm_fn_tensor_f64_item(axm_fn_tensor_f64_reduce_sum(s));
+    return (v == 2.5 && sum == 10.0) ? 0 : 1;
+}
+```
